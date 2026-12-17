@@ -93,6 +93,8 @@ class VmwareObjectModel(BaseModel):
             "DVSNetwork",
             "Disk",
             "SharedDisk",
+            "StandardSwitch",
+            "DistributedSwitch",
         ],
         Field(
             description="Type of the VMware vSphere object.<p> Note that inventory objects with multiple tags (*Multitag* type) can only be added in the Veeam Backup & Replication UI or PowerShell."

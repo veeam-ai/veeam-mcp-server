@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import ssl
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -30,13 +31,15 @@ class VbrClient:
         password: str,
         *,
         verify_tls: bool = True,
-        api_version: str = "1.3-rev2",
+        api_version: str = "1.3-rev3",
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._username = username
         self._password = password
-        self._api_version = api_version
+        # Sent as a header value: httpx refuses one with surrounding whitespace before sending the request, which would
+        # read as a VBR server that cannot be reached.
+        self._api_version = api_version.strip()
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
         self._access_token: str | None = None
@@ -47,6 +50,20 @@ class VbrClient:
             timeout=timeout,
             transport=transport,
         )
+
+    @property
+    def api_version(self) -> str:
+        return self._api_version
+
+    @property
+    def api_version_recognised(self) -> bool:
+        """Whether the configured version reads as a VBR REST API version (`1.3-rev3`), so `speaks` can compare it."""
+        return _parse_api_version(self._api_version) is not None
+
+    def speaks(self, api_version: str) -> bool:
+        """Whether requests are sent as `api_version` or a later one."""
+        configured, wanted = _parse_api_version(self._api_version), _parse_api_version(api_version)
+        return configured is not None and wanted is not None and configured >= wanted
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -96,11 +113,25 @@ class VbrClient:
         return response
 
     async def _send(self, method: str, path: str, *, action: bool, **kwargs: Any) -> httpx.Response:
-        headers = {"x-api-version": self._api_version, "Authorization": f"Bearer {self._access_token}"}
+        headers = {**self._api_version_header(), "Authorization": f"Bearer {self._access_token}"}
         try:
             return await self._client.request(method, path, headers=headers, **kwargs)
         except httpx.TransportError as e:
             raise self._connection_error(e, action=action, timeout=kwargs.get("timeout")) from e
+
+    def _api_version_header(self) -> dict[str, str]:
+        """The `x-api-version` header, or a ToolError naming the setting when it cannot be sent as one.
+
+        Checked when a request is made, not when the client is built, so a bad setting fails the call that uses it.
+        """
+        if not self._api_version.isascii():
+            # httpx would raise a bare UnicodeEncodeError: a header value can only carry ASCII.
+            raise ToolError(
+                f"VBR_API_VERSION {self._api_version!r} has characters other than ASCII, so it cannot be sent as the "
+                "x-api-version header: set it to the REST API version of the VBR server, 1.3-rev3 for VBR 13.2 or "
+                "1.3-rev2 for VBR 13.1. Nothing was sent to VBR."
+            )
+        return {"x-api-version": self._api_version}
 
     async def _ensure_token(self) -> None:
         if self._access_token is not None:
@@ -127,12 +158,18 @@ class VbrClient:
 
     async def _login(self, data: Mapping[str, str | None], *, on_failure: str) -> None:
         try:
-            response = await self._client.post(_TOKEN_PATH, data=data, headers={"x-api-version": self._api_version})
+            response = await self._client.post(_TOKEN_PATH, data=data, headers=self._api_version_header())
         except httpx.TransportError as e:
             raise self._connection_error(e) from e
-        if response.status_code >= 400:
-            raise ToolError(on_failure)
         payload = _json_or_none(response)
+        if response.status_code >= 400:
+            # VBR checks the API version before the credentials, so this says nothing about them.
+            if isinstance(payload, dict) and payload.get("errorCode") == "NotImplemented":
+                raise ToolError(
+                    f"The VBR server does not support REST API version {self._api_version}: set VBR_API_VERSION to one "
+                    f"it supports, 1.3-rev3 for VBR 13.2 or 1.3-rev2 for VBR 13.1.{_error_detail(response)}"
+                )
+            raise ToolError(on_failure)
         token = payload.get("access_token") if isinstance(payload, dict) else None
         if not isinstance(token, str) or not token:
             raise ToolError(
@@ -262,6 +299,16 @@ def _certificate_error(error: BaseException) -> ssl.SSLCertVerificationError | N
         seen.add(id(current))
         current = current.__cause__ or current.__context__
     return None
+
+
+def _parse_api_version(version: str) -> tuple[int, ...] | None:
+    """`1.3-rev2` as a comparable `(1, 3, 2)`, or ``None`` when it is not a VBR REST API version.
+
+    In any letter case, as VBR reads the header: VBR 13.2.0.193 refused the filter values `StorageCopy` and `Idle` at
+    `1.3-REV2` as at `1.3-rev2`. ASCII digits only: a header value cannot carry others.
+    """
+    match = re.fullmatch(r"(\d+)\.(\d+)-rev(\d+)", version, re.IGNORECASE | re.ASCII)
+    return tuple(int(part) for part in match.groups()) if match else None
 
 
 def _json_or_none(response: httpx.Response) -> Any:

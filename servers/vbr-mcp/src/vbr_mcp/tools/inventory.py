@@ -57,6 +57,7 @@ async def browse_inventory(
         "Network",
         "VmwareDatastores",
         "HostsAndDisks",
+        "NetworkSwitches",
         "VAppsAndVms",
         "StoragePolicies",
         "Datastores",
@@ -64,6 +65,8 @@ async def browse_inventory(
         "HostsAndVolumes",
         "Groups",
         "Tags",
+        "Tenancy",
+        "Networks",
     ]
     | None = None,
     name_filter: str | None = None,
@@ -87,9 +90,12 @@ async def browse_inventory(
     `HostsAndDatastores` (datastores, plus the `Datacenter` row a standalone
     ESXi host places VMs into), `VmsAndTemplates` (VM folders), `Network`
     (port groups; dvSwitch ones are `DVSNetwork`), `DatastoresAndVms`,
-    `VmsAndTags`, `VmwareDatastores`, `HostsAndDisks`; Cloud Director:
+    `VmsAndTags`, `VmwareDatastores`, `HostsAndDisks`, `NetworkSwitches`
+    (virtual switches); Cloud Director:
     `VAppsAndVms`, `Network`, `StoragePolicies`, `Datastores`; Hyper-V:
-    `HostsAndVms`, `HostsAndVolumes`, `Groups`, `Tags`, `Network`.
+    `HostsAndVms`, `HostsAndVolumes`, `Groups`, `Tags`, `Network`; VCF
+    Automation: `Tenancy` (organizations down to VMs), `StoragePolicies`,
+    `Networks` (namespaces' NSX networks).
 
     `name_filter` (substring) and `object_type` (e.g. `Host`, `ResourcePool`,
     `Datastore`, `Folder`, `Network`) are shortcuts; `filter` takes a raw VBR

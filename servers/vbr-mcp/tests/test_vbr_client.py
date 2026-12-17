@@ -11,6 +11,8 @@ from pytest_httpx import HTTPXMock
 from vbr_mcp.vbr_client import VbrClient
 
 TOKEN_URL = "https://vbr.example.com:9419/api/oauth2/token"
+# `1.3-rev3` with a FULLWIDTH DIGIT THREE, which `\d` matches unless it is limited to ASCII.
+NON_ASCII = "1.3-rev\uff13"
 
 
 def _add_token_response(httpx_mock: HTTPXMock, access_token: str = "token-1", refresh_token: str = "refresh-1"):
@@ -32,7 +34,7 @@ async def test_get_authenticates_then_sends_bearer_token(vbr_client: VbrClient, 
     assert "grant_type=password" in login_request.read().decode()
     data_request = requests[1]
     assert data_request.headers["Authorization"] == "Bearer token-1"
-    assert data_request.headers["x-api-version"] == "1.3-rev2"
+    assert data_request.headers["x-api-version"] == "1.3-rev3"
 
 
 async def test_get_reuses_cached_token_across_calls(vbr_client: VbrClient, httpx_mock: HTTPXMock):
@@ -67,6 +69,97 @@ async def test_get_with_bad_credentials_raises_tool_error(vbr_client: VbrClient,
 
     with pytest.raises(ToolError, match=r"check credentials \(VBR_USERNAME, VBR_PASSWORD\)"):
         await vbr_client.get("/api/v1/serverInfo")
+
+
+async def test_login_on_an_unsupported_api_version_names_the_setting(vbr_client: VbrClient, httpx_mock: HTTPXMock):
+    message = (
+        "The HTTP resource that matches the request URI 'https://vbr.example.com:9419/api/oauth2/token' does not "
+        "support the API version '1.3-rev3'."
+    )
+    httpx_mock.add_response(url=TOKEN_URL, status_code=400, json={"errorCode": "NotImplemented", "message": message})
+
+    with pytest.raises(
+        ToolError,
+        match=r"does not support REST API version 1\.3-rev3: set VBR_API_VERSION to one it supports, 1\.3-rev3 for "
+        r"VBR 13\.2 or 1\.3-rev2 for VBR 13\.1\.",
+    ):
+        await vbr_client.get("/api/v1/serverInfo")
+
+
+@pytest.mark.parametrize(
+    ("configured", "speaks_rev3"),
+    [
+        ("1.2-rev9", False),
+        ("1.3-rev2", False),
+        ("1.3-rev3", True),
+        ("1.3-rev10", True),
+        ("1.4-rev0", True),
+        # VBR reads the header in any letter case, and the client sends the setting without surrounding whitespace.
+        ("1.3-REV3", True),
+        ("1.3-Rev2", False),
+        (" 1.3-rev3\n", True),
+        ("x", False),
+        ("garbage", False),
+        # Digits of other scripts are not a version a header can carry.
+        (NON_ASCII, False),
+        ("\u0661.3-rev3", False),
+    ],
+)
+def test_speaks_compares_versions_by_their_numbers(configured: str, speaks_rev3: bool):
+    client = VbrClient(base_url="https://vbr.example.com:9419", username="u", password="p", api_version=configured)
+
+    assert client.speaks("1.3-rev3") is speaks_rev3
+
+
+@pytest.mark.parametrize(
+    ("configured", "recognised"),
+    [
+        ("1.3-rev3", True),
+        ("1.3-REV3", True),
+        (" 1.3-rev2 ", True),
+        ("garbage", False),
+        ("1.3", False),
+        (NON_ASCII, False),
+    ],
+)
+def test_api_version_recognised_tells_a_version_from_an_unparseable_setting(configured: str, recognised: bool):
+    client = VbrClient(base_url="https://vbr.example.com:9419", username="u", password="p", api_version=configured)
+
+    assert client.api_version_recognised is recognised
+
+
+async def test_api_version_is_sent_without_surrounding_whitespace(httpx_mock: HTTPXMock):
+    # httpx refuses a header value with a leading space before sending, which read as an unreachable server.
+    client = VbrClient(base_url="https://vbr.example.com:9419", username="u", password="p", api_version=" 1.3-rev3\n")
+    _add_token_response(httpx_mock)
+    httpx_mock.add_response(url="https://vbr.example.com:9419/api/v1/serverInfo", json={"name": "vbr-01"})
+
+    try:
+        await client.get("/api/v1/serverInfo")
+    finally:
+        await client.aclose()
+
+    assert client.api_version == "1.3-rev3"
+    assert [r.headers["x-api-version"] for r in httpx_mock.get_requests()] == ["1.3-rev3", "1.3-rev3"]
+
+
+async def test_a_non_ascii_api_version_fails_a_request_with_a_tool_error_naming_it(httpx_mock: HTTPXMock):
+    # httpx raises a bare UnicodeEncodeError for a header value it cannot encode as ASCII. Building the client does
+    # not fail: only a call that would send the header does.
+    client = VbrClient(base_url="https://vbr.example.com:9419", username="u", password="p", api_version=NON_ASCII)
+
+    try:
+        with pytest.raises(ToolError) as refused:
+            await client.get("/api/v1/serverInfo")
+    finally:
+        await client.aclose()
+
+    assert str(refused.value) == (
+        f"VBR_API_VERSION {NON_ASCII!r} has characters other than ASCII, so it cannot be sent as the x-api-version "
+        "header: set it to the REST API version of the VBR server, 1.3-rev3 for VBR 13.2 or 1.3-rev2 for VBR 13.1. "
+        "Nothing was sent to VBR."
+    )
+    assert not httpx_mock.get_requests()
 
 
 async def test_get_on_missing_object_raises_not_found_tool_error(vbr_client: VbrClient, httpx_mock: HTTPXMock):

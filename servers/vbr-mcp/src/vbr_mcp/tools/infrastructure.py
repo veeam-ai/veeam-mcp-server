@@ -41,7 +41,6 @@ RepositoryType = Literal[
     "S3GlacierCompatible",
     "S3Integrated",
     "Cloud",
-    "HPStoreOnce",
     "Foreign",
     "SanSnapshotOnly",
     "Tape",
@@ -53,19 +52,41 @@ RepositoryType = Literal[
     "AmazonS3GlacierExternal",
     "GoogleArchiveStorageExternal",
     "AzureArchiveStorageExternal",
-    "HPStoreOnceCloudBank",
+    "HPEStoreOnceCloudBank",
     "VeeamVault",
     "ElevenElevenS3",
     "AbrVirtual",
     "VeeamDataCloudVaultArchive",
-    "VeeamDataCloudVaultExternal",
+    "VeeamDataCloudVaultAwsExternal",
+    "VeeamDataCloudVaultAzureExternal",
+]
+
+
+# `EProxyType`
+ProxyType = Literal[
+    "ViProxy",
+    "HvProxy",
+    "GeneralPurposeProxy",
+    "NutanixAHV",
+    "PVE",
+    "CdpProxy",
+    "Xen",
+    "HpeVme",
+    "OVirtKvm",
+    "ScaleComputing",
+    "SangforHci",
+    "OpenNebula",
+    "Platform9",
+    "VergeIo",
+    "RedHatOpenStack",
+    "Virtuozzo",
 ]
 
 
 @mcp.tool(annotations=READ_ONLY)
 async def list_proxies(
     name_filter: str | None = None,
-    type_filter: Literal["ViProxy", "HvProxy", "GeneralPurposeProxy", "NutanixAHV", "PVE"] | None = None,
+    type_filter: ProxyType | None = None,
 ) -> list[dict[str, Any]]:
     """List backup proxies, joined with their live state (one flat row per proxy).
 

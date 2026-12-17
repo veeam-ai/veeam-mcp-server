@@ -3,11 +3,12 @@
 
 """Checks on the vSphere inventory objects a restore request places a VM with.
 
-The request models only check shape: any of the 21 vSphere object types fits any
+The request models only check shape: any of the 23 vSphere object types fits any
 `VmwareObjectModel` slot. These checks reject what VBR would refuse - or worse,
 silently ignore - before the request is sent, with a message saying which inventory
 row to pass instead. They were derived by running the requests against VBR 13.1
-(REST API 1.3-rev2).
+(REST API 1.3-rev2), except `check_network_rule`, which follows the REST API
+1.3-rev3 specification of network mapping rules.
 """
 
 from __future__ import annotations
@@ -53,10 +54,21 @@ def check_placement(
             )
 
 
-def check_type(field: str, obj: VmwareObjectModel | None, allowed: frozenset[str]) -> None:
-    """Validate an inventory object that is not tied to the destination server (e.g. a source network)."""
-    if obj is not None:
-        _check_type(field, obj, allowed)
+def check_network_rule(
+    field: str, source_field: str, target_network: VmwareObjectModel | None, *, disconnect: bool
+) -> None:
+    """Reject a network mapping rule that does not say where its source network goes.
+
+    For an adapter rule with neither, the 1.3-rev3 specification says a restore to vSphere keeps the network recorded in
+    the restore point, which can put the restored VM on the original's network next to the original. For a
+    source-network rule it does not say. Either way this tool asks for one of the two.
+    """
+    if target_network is None and not disconnect:
+        raise ToolError(f"`{field}` needs a `targetNetwork`, or `{source_field}.disconnect: true`.")
+    if target_network is not None and disconnect:
+        raise ToolError(
+            f"`{field}` has both a `targetNetwork` and `{source_field}.disconnect: true`: pass one of them."
+        )
 
 
 def _check_type(field: str, obj: VmwareObjectModel, allowed: frozenset[str]) -> None:

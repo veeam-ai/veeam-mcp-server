@@ -35,16 +35,28 @@ async def test_list_jobs_tags_schedule_kind(mcp_client: Client, httpx_mock: HTTP
     ]
 
 
-async def test_list_jobs_copy_job_gets_copy_schedule_kind(mcp_client: Client, httpx_mock: HTTPXMock):
+@pytest.mark.parametrize(
+    ("job_type", "schedule", "kind"),
+    [
+        ("BackupCopy", {}, "copy"),
+        ("StorageCopy", {"isEnabled": False}, "copy"),
+        ("VSphereCdpPolicy", {"rpoOptions": {}, "shortTermRetention": {}, "longTermRetention": {}}, "continuously"),
+        ("WindowsUniversalCdpPolicy", {"rpoOptions": {}}, "continuously"),
+        ("LinuxUniversalCdpPolicy", {"rpoOptions": {}}, "continuously"),
+    ],
+)
+async def test_list_jobs_types_with_their_own_schedule_get_its_kind(
+    mcp_client: Client, httpx_mock: HTTPXMock, job_type: str, schedule: dict, kind: str
+):
     _add_token_response(httpx_mock)
     httpx_mock.add_response(
         url=f"{BASE}/api/v1/jobs?skip=0&limit=200",
-        json={"data": [{"id": "j2", "type": "BackupCopy"}], "pagination": {"total": 1}},
+        json={"data": [{"id": "j2", "type": job_type, "schedule": schedule}], "pagination": {"total": 1}},
     )
 
     result = await mcp_client.call_tool("list_jobs", {})
 
-    assert tool_data(result)[0]["scheduleKind"] == "copy"
+    assert tool_data(result)[0]["scheduleKind"] == kind
 
 
 async def test_list_jobs_with_id_reads_one_job(mcp_client: Client, httpx_mock: HTTPXMock):

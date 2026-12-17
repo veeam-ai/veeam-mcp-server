@@ -10,7 +10,17 @@ from vbr_mcp.server import mcp, vbr_client
 from vbr_mcp.tool_annotations import DESTRUCTIVE, READ_ONLY, WRITE
 
 # These types carry a copy-specific schedule, not a standard `BackupScheduleModel`.
-_COPY_JOB_TYPES = frozenset({"BackupCopy", "LegacyBackupCopy", "FileBackupCopy", "EntraIDTenantBackupCopy"})
+_COPY_JOB_TYPES = frozenset({
+    "BackupCopy",
+    "LegacyBackupCopy",
+    "FileBackupCopy",
+    "EntraIDTenantBackupCopy",
+    "StorageCopy",
+})
+
+# CDP policies replicate continuously: their `schedule` (`CdpPolicyScheduleModel`) holds RPO and retention options
+# instead of the run settings `_schedule_kind` reads from a standard `BackupScheduleModel`.
+_CDP_POLICY_TYPES = frozenset({"VSphereCdpPolicy", "WindowsUniversalCdpPolicy", "LinuxUniversalCdpPolicy"})
 
 # `EJobType`
 JobType = Literal[
@@ -37,14 +47,35 @@ JobType = Literal[
     "LinuxAgentBackupWorkstationPolicy",
     "WindowsAgentBackupServerPolicy",
     "LinuxAgentBackupServerPolicy",
+    "UnixAgentBackupServerPolicy",
+    "MacAgentBackupServerPolicy",
+    "MacAgentBackupWorkstationPolicy",
     "NutanixAHVBackupJob",
     "ProxmoxBackupJob",
     "IrisBackup",
+    "VSphereCdpPolicy",
+    "WindowsUniversalCdpPolicy",
+    "LinuxUniversalCdpPolicy",
     "WindowsAgentBackupFailoverCluster",
+    "HpeVmeBackupJob",
+    "XenBackupJob",
+    "OVirtKvmBackupJob",
+    "ScaleComputingBackupJob",
+    "SangforHciBackupJob",
+    "KubeVirtBackupJob",
+    "OpenNebulaBackupJob",
+    "Platform9BackupJob",
+    "VergeIoBackupJob",
+    "StorageCopy",
+    "UnixAgentBackup",
+    "StorageSnapshot",
+    "RedHatOpenStackBackupJob",
+    "VirtuozzoBackupJob",
+    "MacAgentBackup",
 ]
 
 # `EJobStatus`
-JobStatus = Literal["Running", "Inactive", "Disabled", "Enabled", "Stopping", "Stopped", "Starting"]
+JobStatus = Literal["Running", "Inactive", "Disabled", "Enabled", "Stopping", "Stopped", "Starting", "Idle"]
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -78,6 +109,8 @@ async def list_jobs(
 def _schedule_kind(job: dict[str, Any]) -> str:
     if job.get("type") in _COPY_JOB_TYPES:
         return "copy"
+    if job.get("type") in _CDP_POLICY_TYPES:
+        return "continuously"
     schedule = job.get("schedule") or {}
     if (schedule.get("afterThisJob") or {}).get("isEnabled"):
         return "chained"
@@ -102,8 +135,8 @@ async def get_job_states(
     """List jobs' live operational state: running/idle status, last-run result, progress/throughput, bottleneck.
 
     `status`: only `"Running"` (and the transitional `"Starting"`/`"Stopping"`)
-    means a session is active now. `"Stopped"`, `"Inactive"` and `"Enabled"` are
-    normal idle states, not a fault - `"Stopped"` is how a job reads after its
+    means a session is active now. `"Stopped"`, `"Inactive"`, `"Enabled"` and
+    `"Idle"` are normal idle states, not a fault - `"Stopped"` is how a job reads after its
     run finished, not a sign that someone stopped it. On an idle job,
     `progressPercent`/`sessionProgress` describe its last run (100 = that run
     completed), not current activity. `lastResult == "None"` means never run (or

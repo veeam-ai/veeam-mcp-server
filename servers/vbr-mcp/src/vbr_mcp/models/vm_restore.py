@@ -64,7 +64,7 @@ class RestoreTargetDatastoresSpec(BaseModel):
 
 
 class RestoreTargetFolderSpec(BaseModel):
-    """Destination VM folder."""
+    """Destination VM folder and the name of the restored VM. The two are independent of each other."""
 
     model_config = ConfigDict(
         extra="forbid",
@@ -75,7 +75,10 @@ class RestoreTargetFolderSpec(BaseModel):
             description="Name of the restored VM. Note that if you do not specify a value for this property, Veeam Backup & Replication will use the original VM name."
         ),
     ] = None
-    folder: VmwareObjectModel
+    folder: Annotated[
+        VmwareObjectModel | None,
+        Field(description="Destination folder. If you do not specify it, the VM keeps the original folder."),
+    ] = None
     restoreVmTags: Annotated[
         bool | None,
         Field(
@@ -84,26 +87,49 @@ class RestoreTargetFolderSpec(BaseModel):
     ] = None
 
 
-class RestoreTargetNetworkMappingModel(BaseModel):
-    """Network mapping rule."""
+class ViRestoreSourceNetworkModel(BaseModel):
+    """Source network, identified by the network name recorded in the restore point. The rule remaps every network adapter connected to this network."""
 
     model_config = ConfigDict(
         extra="forbid",
     )
-    sourceNetwork: VmwareObjectModel
-    targetNetwork: VmwareObjectModel
+    name: Annotated[
+        str,
+        Field(
+            description="Name of the source network as recorded in the restore point: the `name` of a row from "
+            "`POST /api/v1/restorePoints/{id}/networkInfo`."
+        ),
+    ]
+    disconnect: Annotated[
+        bool,
+        Field(
+            description="If `true`, the rule disconnects the restored VM's network adapters on this source network "
+            "(the specification's text for this field says the VM is not connected to any virtual network). To "
+            "disconnect the whole VM for certain, set `network.disconnected: true`."
+        ),
+    ] = False
 
 
-class RestoreTargetNetworkSpec(BaseModel):
-    """Network to which the restored VM will be connected. To get a network object, run the [Get Inventory Objects](#/Inventory-Browser/GetInventoryObjects) request."""
+class ViRestoreTargetNetworkMappingModel(BaseModel):
+    """Network mapping rule for a single source network: pass `targetNetwork`, or disconnect the source network."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    sourceNetwork: ViRestoreSourceNetworkModel
+    targetNetwork: VmwareObjectModel | None = None
+
+
+class ViRestoreTargetNetworkSpec(BaseModel):
+    """Networks to which the restored VM will be connected. To get a target network object, run the [Get Inventory Objects](#/Inventory-Browser/GetInventoryObjects) request."""
 
     model_config = ConfigDict(
         extra="forbid",
     )
     networks: Annotated[
-        list[RestoreTargetNetworkMappingModel],
+        list[ViRestoreTargetNetworkMappingModel],
         Field(
-            description="Array of network mapping rules. To get a network object, run the [Get Inventory Objects](#/Inventory-Browser/GetInventoryObjects) request.",
+            description="Array of network mapping rules. Each rule remaps a single source network, which can be specified only once. To get a target network object, run the [Get Inventory Objects](#/Inventory-Browser/GetInventoryObjects) request.",
             min_length=1,
         ),
     ]

@@ -58,6 +58,19 @@ async def test_browse_inventory_without_server_lists_managed_servers(mcp_client:
     }
 
 
+@pytest.mark.parametrize("hierarchy_type", ["Tenancy", "StoragePolicies", "Networks"])
+async def test_browse_inventory_offers_the_vcf_automation_hierarchies(
+    mcp_client: Client, httpx_mock: HTTPXMock, hierarchy_type: str
+):
+    _add_token_response(httpx_mock)
+    path = "/api/v1/inventory/vcfa.lab.local"
+    httpx_mock.add_response(url=f"{BASE}{path}", json={"data": [], "pagination": {"total": 0}})
+
+    await mcp_client.call_tool("browse_inventory", {"server_name": "vcfa.lab.local", "hierarchy_type": hierarchy_type})
+
+    assert _posted_body(httpx_mock, path)["hierarchyType"] == hierarchy_type
+
+
 async def test_browse_inventory_drills_into_a_server_with_combined_filters(mcp_client: Client, httpx_mock: HTTPXMock):
     _add_token_response(httpx_mock)
     path = "/api/v1/inventory/esx02.lab.local"
