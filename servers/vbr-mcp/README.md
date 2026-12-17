@@ -46,8 +46,22 @@ See [SECURITY.md](SECURITY.md) for the full security model and how to report a v
 
 ## Prerequisites
 
-- **Veeam Backup & Replication 13**. The server sends `x-api-version: 1.3-rev2` by default; set `VBR_API_VERSION` for
-  other builds.
+- **Veeam Backup & Replication 13.2**. The server sends `x-api-version: 1.3-rev3` by default, the REST API revision
+  released with VBR 13.2.
+  On VBR 13.1 set `VBR_API_VERSION=1.3-rev2`. This version of vbr-mcp cannot send the following to VBR 13.1:
+  - a customized vSphere restore (`restore_vsphere_vm`) of a VM that has networks, which needs a network mapping. It
+    refuses `network` before contacting VBR, and a customized restore without `network` once it has read the restore
+    point's networks;
+  - network mapping for Instant Recovery from another platform (`networkMapping` of
+    `start_instant_recovery_vsphere_vm`), refused before contacting VBR;
+  - `folder` without `folder.folder`, for example to rename a restored VM without moving it, refused before contacting
+    VBR. VBR 13.1 takes `folder` only with `folder.folder` set, so pass `folder.folder` as well;
+  - the filter values 1.3-rev3 renamed or removed: `AWSEC2` (now `AWS`) for `list_protected_objects`, and `HPStoreOnce`
+    and `HPStoreOnceCloudBank` (now `HPEStoreOnceCloudBank`) for `list_repositories`. These filters do not offer them,
+    so on 13.1 list without that filter. The filter values new in 1.3-rev3 are offered, but 1.3-rev2 does not have
+    them.
+
+  For the two network mappings on VBR 13.1, use the VBR console or an earlier vbr-mcp release.
 - A VBR account that can use the REST API, and network access to the REST API port (9419 by default).
 - One of the following:
   - [**uv**](https://docs.astral.sh/uv/getting-started/installation/) to run the server locally. It installs
@@ -78,7 +92,7 @@ cp .env.example .env
 | `VBR_USERNAME` | — | VBR REST API username used for the password grant |
 | `VBR_PASSWORD` | — | VBR REST API password used for the password grant |
 | `VBR_VERIFY_TLS` | `True` | Verify the VBR server's TLS certificate. Set to `False` for self-signed lab certificates only |
-| `VBR_API_VERSION` | `1.3-rev2` | Sent as the `x-api-version` header |
+| `VBR_API_VERSION` | `1.3-rev3` | Sent as the `x-api-version` header |
 | `VBR_REQUEST_TIMEOUT_SEC` | `30.0` | Per-request timeout for calls to VBR, in seconds |
 
 - The server finds `.env` next to its own code, whatever working directory it is launched from. This matters because
@@ -412,7 +426,7 @@ make check-env-example  # fail if .env.example drifted from the settings classes
 `make env-example` after changing `src/vbr_mcp/settings.py`.
 
 Tools that send structured request bodies take Pydantic models from `src/vbr_mcp/models/`, so each tool publishes
-VBR's real body schema to MCP clients instead of a free-form object. The models mirror the VBR REST API 1.3-rev2
+VBR's real body schema to MCP clients instead of a free-form object. The models mirror the VBR REST API 1.3-rev3
 schemas of the same name and are maintained by hand, one module per tool plus `shared.py` for parts several tools use.
 Add or adjust one when a tool needs another body part.
 
@@ -420,7 +434,10 @@ The models check a request's shape; `src/vbr_mcp/vsphere_placement.py` and the r
 anything is sent. They reject what VBR was seen to refuse or silently ignore when tested against VBR 13.1: a placement
 object of the wrong type, objects from different managed servers, a standalone ESXi host's `ha-host` row, an Instant
 Recovery folder that is a `Datacenter`, restore disk names that are not the restore point's own, and a customized VM
-restore without a network mapping for a VM that has networks.
+restore without a network mapping for a VM that has networks. Two checks of network mapping rules follow the 1.3-rev3
+specification: a rule must name a source network or adapter as the restore point records it, and only once. Two are
+vbr-mcp's own: every recorded network or adapter needs a rule, and every rule a target network or `disconnect`. The
+specification does not say what VBR does with a network or adapter left without a rule.
 
 The test suite mocks the VBR REST API at the transport layer with `pytest-httpx` and drives the tools through the real
 MCP protocol with an in-process `fastmcp.Client`, so no VBR server is needed to run it. The evals in

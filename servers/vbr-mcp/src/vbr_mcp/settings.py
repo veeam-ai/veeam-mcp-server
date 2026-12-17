@@ -23,7 +23,7 @@ class VbrSettings(BaseSettings):
     username: str = Field(default="", description="VBR REST API username used for the password grant.")
     password: str = Field(default="", description="VBR REST API password used for the password grant.")
     verify_tls: bool = Field(default=True, description="Verify the VBR server's TLS certificate.")
-    api_version: str = Field(default="1.3-rev2", description="VBR REST API version sent via the x-api-version header.")
+    api_version: str = Field(default="1.3-rev3", description="VBR REST API version sent via the x-api-version header.")
     request_timeout_sec: float = Field(default=30.0, description="Per-request timeout for calls to the VBR server.")
 
 

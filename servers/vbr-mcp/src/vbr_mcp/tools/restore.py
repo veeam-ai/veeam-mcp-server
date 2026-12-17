@@ -17,6 +17,7 @@ from vbr_mcp.models.instant_recovery import (
     InstantViVMCustomizedRecoveryDatastoreSpec,
     InstantViVMCustomizedRecoveryDestinationSpec,
     InstantViVMOtherPlatformRecoveryDestinationSpec,
+    ViRestoreTargetNetworkAdapterMappingModel,
 )
 from vbr_mcp.models.instant_recovery_migration import ViVMQuickMigrationDatastoresSpec
 from vbr_mcp.models.object_storage_restore import (
@@ -28,7 +29,7 @@ from vbr_mcp.models.vm_restore import (
     RestoreProxySpec,
     RestoreTargetDatastoresSpec,
     RestoreTargetFolderSpec,
-    RestoreTargetNetworkSpec,
+    ViRestoreTargetNetworkSpec,
 )
 from vbr_mcp.pagination import fetch_all
 from vbr_mcp.server import mcp, vbr_client
@@ -39,14 +40,19 @@ from vbr_mcp.vsphere_placement import (
     PLACEMENT_ROOTS,
     RESOURCE_POOLS,
     VM_FOLDERS,
+    check_network_rule,
     check_placement,
-    check_type,
 )
 
 _MOUNT_PATH = "/api/v1/restore/instantRecovery/vSphere/vm"
 # VBR answers restore/migration starts only after preparing them - a migration start took 73 s against VBR 13.1 - so
 # these POSTs get more time than the client default rather than failing while VBR goes on to start the action.
 _ACTION_TIMEOUT_SEC = 600.0
+# The first REST API version that takes restore placements the way `models/` describe them (VBR 13.2).
+_PLACEMENT_API_VERSION = "1.3-rev3"
+_SET_PLACEMENT_API_VERSION = f"On VBR 13.2, set `VBR_API_VERSION={_PLACEMENT_API_VERSION}`."
+# An argument older versions take only in another form: they need `folder.folder` with `folder`.
+_FOLDER_WITHOUT_FOLDER = "`folder` without `folder.folder`"
 
 
 def _put(body: dict[str, Any], **fields: object) -> None:
@@ -56,6 +62,44 @@ def _put(body: dict[str, Any], **fields: object) -> None:
             body[name] = value.model_dump(mode="json", exclude_none=True)
         elif value is not None:
             body[name] = value
+
+
+def _check_placement_api_version(arguments: Mapping[str, bool]) -> None:
+    """Refuse arguments only REST API 1.3-rev3 (VBR 13.2) takes as this tool sends them, before anything is sent to VBR.
+
+    `arguments` maps each argument, as a message names it, to whether the call uses it. The 1.3-rev2 specification
+    (VBR 13.1) has them in another shape or not at all, so they are not sent at an older API version.
+    """
+    if vbr_client.speaks(_PLACEMENT_API_VERSION):
+        return
+    if not (used := [name for name, is_used in arguments.items() if is_used]):
+        return
+    needs = f"{' and '.join(used)} {'needs' if len(used) == 1 else 'need'} VBR 13.2 (REST API {_PLACEMENT_API_VERSION})"
+    if not vbr_client.api_version_recognised:
+        raise ToolError(f"{_unrecognised_api_version(needs)} Nothing was sent to VBR.")
+    older = _older_api_version()
+    message = (
+        f"{needs}, but VBR_API_VERSION is {vbr_client.api_version}, and this version of vbr-mcp cannot send "
+        f"{'it' if len(used) == 1 else 'them'} to {older}. Nothing was sent to VBR. {_SET_PLACEMENT_API_VERSION}"
+    )
+    if any(name != _FOLDER_WITHOUT_FOLDER for name in used):
+        message += f" On {older}, do this in the VBR console or with an earlier vbr-mcp release."
+    if _FOLDER_WITHOUT_FOLDER in used:
+        message += " VBR 13.1 takes `folder` only with `folder.folder` set: pass `folder.folder` too."
+    raise ToolError(message)
+
+
+def _older_api_version() -> str:
+    """The configured REST API version, older than 1.3-rev3, as a refusal names it: VBR 13.1 serves 1.3-rev2."""
+    return "VBR 13.1" if vbr_client.speaks("1.3-rev2") else f"REST API {vbr_client.api_version}"
+
+
+def _unrecognised_api_version(needs: str) -> str:
+    """A refusal of what `needs` 1.3-rev3 while the configured REST API version cannot be read."""
+    return (
+        f"{needs}, but VBR_API_VERSION {vbr_client.api_version!r} is not a recognised REST API version (e.g. "
+        f"`{_PLACEMENT_API_VERSION}`): set it to `{_PLACEMENT_API_VERSION}` for VBR 13.2."
+    )
 
 
 def _check_mode(mode: str, *, required: Mapping[str, object], not_allowed: Mapping[str, object]) -> None:
@@ -90,9 +134,15 @@ async def start_instant_recovery_vsphere_vm(
     and `restoredVmName`. `mode="OtherPlatform"` (a backup of a non-vSphere
     workload, e.g. a Hyper-V VM or a Veeam Agent backup) takes the same
     placement in `other_platform_destination` instead, plus `networkMapping`:
-    each `sourceNetwork` is a row of the restore point's
-    `api_post_query('/api/v1/restorePoints/{id}/networkInfo')` as-is, each
-    `targetNetwork` an inventory `Network` row. `datastore` defaults to keeping
+    one rule for each network adapter, i.e. each row of the restore point's
+    `api_post_query('/api/v1/restorePoints/{id}/networkInfo')` (the
+    specification does not say where VBR connects an adapter left without
+    a rule, so this tool refuses that). A
+    rule takes its row as-is as `sourceNetworkAdapter.network`, and an
+    inventory `Network` row as `targetNetwork` or else
+    `sourceNetworkAdapter.disconnect: true`. Without `networkMapping` this
+    tool sends the restore unchecked; the specification does not say which
+    networks VBR then connects the adapters to. `datastore` defaults to keeping
     redo logs in vPower NFS (`{"redirectEnabled": false}`); to redirect them pass
     `{"redirectEnabled": true, "cacheDatastore": <Datastore row>}`. Every vSphere
     object is an inventory row passed as-is, all from the same managed server:
@@ -106,6 +156,9 @@ async def start_instant_recovery_vsphere_vm(
     MAC/IP: pass `nics_enabled=False` or `power_up=False` to avoid a clash.
     Returns the VBR session of the start; its `id` is also the mount id - poll
     `get_instant_recovery_mount_status(mount_id=<that id>)` until `Mounted`.
+    On VBR 13.1 (`VBR_API_VERSION=1.3-rev2`) this tool cannot send
+    `networkMapping` and refuses it: there, map networks in the VBR console or
+    with an earlier vbr-mcp release.
     """
     target: InstantViVMCustomizedRecoveryDestinationSpec | InstantViVMOtherPlatformRecoveryDestinationSpec | None
     if mode == "OriginalLocation":
@@ -154,6 +207,14 @@ async def start_instant_recovery_vsphere_vm(
         mappings = (
             target.networkMapping if isinstance(target, InstantViVMOtherPlatformRecoveryDestinationSpec) else None
         )
+        _check_placement_api_version({"`networkMapping`": mappings is not None})
+        for i, mapping in enumerate(mappings or []):
+            check_network_rule(
+                f"{field}.networkMapping[{i}]",
+                "sourceNetworkAdapter",
+                mapping.targetNetwork,
+                disconnect=mapping.sourceNetworkAdapter.disconnect,
+            )
         check_placement(
             f"{field}.destinationHost",
             host,
@@ -171,6 +232,8 @@ async def start_instant_recovery_vsphere_vm(
                 "datastore.cacheDatastore": (datastore.cacheDatastore, DATASTORES),
             },
         )
+        if mappings is not None:
+            await _check_adapter_rules(restore_point_id, f"{field}.networkMapping", mappings)
     body: dict[str, Any] = {
         "restorePointId": restore_point_id,
         "type": mode,
@@ -427,7 +490,7 @@ async def restore_vsphere_vm(
     resource_pool: VmwareObjectModel | None = None,
     datastore: RestoreTargetDatastoresSpec | None = None,
     folder: RestoreTargetFolderSpec | None = None,
-    network: RestoreTargetNetworkSpec | None = None,
+    network: ViRestoreTargetNetworkSpec | None = None,
 ) -> dict[str, Any] | None:
     """Restore an entire vSphere VM (a full-copy restore, not Instant Recovery) from `restore_point_id`.
 
@@ -439,22 +502,31 @@ async def restore_vsphere_vm(
     hard-to-reverse choice; only pass it when the caller explicitly wants that.
     `mode="Customized"` requires `destination_host`, `datastore.defaultDatastore`
     and `network` (VBR would otherwise silently keep the source network
-    settings; only a VM backed up without networks may leave it out), and can
+    settings; a VM backed up without networks leaves it out), and can
     take `resource_pool` and `folder`. `folder.vmName`
-    renames the VM, so a rename needs a `folder`: a VM `Folder` row under a
+    renames the VM; `folder.folder` moves it: a VM `Folder` row under a
     vCenter, or the `Datacenter` row (`HostsAndDatastores` browse) on a
-    standalone ESXi host. Every vSphere object is an inventory row passed as-is:
-    the host a `Host` row from `browse_inventory(..., hierarchy_type=
+    standalone ESXi host. Without it the VM keeps its original folder. Every
+    vSphere object is an inventory row passed as-is: the host a `Host` row from `browse_inventory(..., hierarchy_type=
     "HostsAndClusters")` (a standalone ESXi host: its `list_vmware_hosts` row),
     the rest from `browse_inventory` on the host's `hostName` server (target
-    networks: `hierarchy_type="Network"`;
-    source networks: the source server's rows matching the restore point's
-    `api_post_query('/api/v1/restorePoints/{id}/networkInfo')` by name - its
-    `id` is not the inventory `objectId`, e.g. `id: "192"` for the row with
-    `objectId: "VM Network"`, so pass the inventory row). Per-disk
-    placement (`datastore.diskMappings`) names disks as
+    networks: `hierarchy_type="Network"`). A source network is named as the
+    restore point's `api_post_query('/api/v1/restorePoints/{id}/networkInfo')`
+    does (`sourceNetwork.name`). Every network listed there needs a rule (this
+    tool's own requirement: the specification does not say what VBR does with
+    a recorded network left without one), and each rule a
+    `targetNetwork` or `sourceNetwork.disconnect: true`, which disconnects the
+    adapters on that network (the specification's text for the field says it
+    leaves the VM unconnected). To disconnect the whole VM for certain, pass
+    `network.disconnected: true`, which lifts both requirements;
+    `network.networks` still needs at least one rule naming a network listed
+    there. Per-disk placement (`datastore.diskMappings`) names disks as
     `GET /api/v1/restorePoints/{id}/disks` does.
+    On VBR 13.1 (`VBR_API_VERSION=1.3-rev2`) this tool cannot send `network`,
+    so a customized restore works there only for a VM backed up without
+    networks, and VBR 13.1 takes `folder` only with `folder.folder` set.
     """
+    _check_restore_proxies(restore_proxies)
     placement = {
         "destination_host": destination_host,
         "resource_pool": resource_pool,
@@ -476,6 +548,10 @@ async def restore_vsphere_vm(
         assert destination_host is not None  # narrowed by the check above
         assert datastore is not None
         networks = network.networks if network is not None else []
+        _check_placement_api_version({
+            "`network`": network is not None,
+            _FOLDER_WITHOUT_FOLDER: folder is not None and folder.folder is None,
+        })
         check_placement(
             "destination_host",
             destination_host,
@@ -494,13 +570,23 @@ async def restore_vsphere_vm(
                 },
             },
         )
-        for i, mapping in enumerate(networks):
-            check_type(f"network.networks[{i}].sourceNetwork", mapping.sourceNetwork, NETWORKS)
-        if network is None:
-            await _check_backed_up_without_networks(restore_point_id)
-        if datastore.diskMappings:
-            await _check_disk_names(restore_point_id, [mapping.diskName for mapping in datastore.diskMappings])
-    _check_restore_proxies(restore_proxies)
+        if network is not None and not network.disconnected:
+            for i, mapping in enumerate(networks):
+                check_network_rule(
+                    f"network.networks[{i}]",
+                    "sourceNetwork",
+                    mapping.targetNetwork,
+                    disconnect=mapping.sourceNetwork.disconnect,
+                )
+        source_names = [mapping.sourceNetwork.name for mapping in networks]
+        if len(set(source_names)) != len(source_names):
+            raise ToolError("`network.networks` maps the same source network more than once.")
+        disk_names = [mapping.diskName for mapping in datastore.diskMappings or []]
+        if len(set(disk_names)) != len(disk_names):
+            raise ToolError("`datastore.diskMappings` maps the same disk more than once.")
+        await _check_networks(restore_point_id, network)
+        if disk_names:
+            await _check_disk_names(restore_point_id, disk_names)
     body: dict[str, Any] = {
         "restorePointId": restore_point_id,
         "type": mode,
@@ -521,20 +607,145 @@ async def restore_vsphere_vm(
     return await vbr_client.post("/api/v1/restore/vmRestore/vSphere", json=body, timeout=_ACTION_TIMEOUT_SEC)
 
 
-async def _check_backed_up_without_networks(restore_point_id: UUID) -> None:
+async def _backed_up_networks(restore_point_id: UUID) -> list[dict[str, Any]]:
+    """The network rows the restore point recorded, as `POST /api/v1/restorePoints/{id}/networkInfo` lists them."""
+    info = await vbr_client.post(f"/api/v1/restorePoints/{restore_point_id}/networkInfo", json={}, read_only=True)
+    return [row for row in (info or {}).get("data", []) if isinstance(row, dict)]
+
+
+def _network_name(row: dict[str, Any]) -> str | None:
+    name = row.get("name")
+    return name if isinstance(name, str) and name else None
+
+
+def _network_label(row: dict[str, Any], *, with_id: bool = False) -> str:
+    """A recorded network row as an error message names it: by name (and id), or by id when it has no name."""
+    if (name := _network_name(row)) is None:
+        return f"(unnamed, id {row.get('id')})"
+    return f"{name!r} (id {row.get('id')})" if with_id else repr(name)
+
+
+def _network_labels(rows: list[dict[str, Any]], *, with_id: bool = False) -> str:
+    return ", ".join(dict.fromkeys(_network_label(row, with_id=with_id) for row in rows)) or "(none)"
+
+
+async def _check_networks(restore_point_id: UUID, network: ViRestoreTargetNetworkSpec | None) -> None:
+    """Reject a customized restore whose `network` does not fit the networks the restore point recorded.
+
+    The 1.3-rev3 specification identifies a source network by the name recorded in the restore point. It does not say
+    what VBR does with a recorded network that `network` leaves without a rule, so this tool asks for a rule for each.
+    """
+    rows = await _backed_up_networks(restore_point_id)
+    if rows and all(_network_name(row) is None for row in rows):
+        # `network.networks` needs a rule naming a recorded network, even with `network.disconnected: true`.
+        raise ToolError(
+            f"The restore point records the VM's networks without names: {_network_labels(rows)}. vbr-mcp cannot map "
+            "networks recorded without names, so it cannot do a customized restore of this VM: use the VBR console."
+        )
+    if network is None:
+        _check_backed_up_without_networks(rows)
+    else:
+        _check_source_networks(rows, network)
+
+
+def _check_source_networks(rows: list[dict[str, Any]], network: ViRestoreTargetNetworkSpec) -> None:
+    """Reject rules for networks the restore point does not have and, unless the VM is disconnected, unmapped networks.
+
+    `rows` are the restore point's recorded networks: none, or at least one of them named.
+    """
+    if not rows:
+        raise ToolError("The VM was backed up without networks, so `network` has nothing to map: leave `network` out.")
+    names = [mapping.sourceNetwork.name for mapping in network.networks]
+    known = {_network_name(row) for row in rows} - {None}
+    if unknown := [name for name in names if name not in known]:
+        raise ToolError(
+            f"Unknown `network.networks[].sourceNetwork.name` {', '.join(map(repr, unknown))}: the restore point's "
+            f"networks are {_network_labels(rows)} - use those exact names."
+        )
+    if network.disconnected:
+        return
+    if nameless := [row for row in rows if _network_name(row) is None]:
+        raise ToolError(
+            f"The restore point records networks without a name: {_network_labels(nameless)}. No `network.networks` "
+            "rule can name them, and vbr-mcp needs a rule for every recorded network: pass "
+            "`network.disconnected: true` to restore the VM disconnected from every network."
+        )
+    if unmapped := [row for row in rows if _network_name(row) not in names]:
+        raise ToolError(
+            f"`network.networks` has no rule for the restore point's networks {_network_labels(unmapped)}: vbr-mcp "
+            "needs a rule for every recorded network. Give each a rule with a "
+            "`targetNetwork` or `sourceNetwork.disconnect: true`, or pass `network.disconnected: true` to disconnect "
+            "the whole VM."
+        )
+
+
+async def _check_adapter_rules(
+    restore_point_id: UUID, field: str, mappings: list[ViRestoreTargetNetworkAdapterMappingModel]
+) -> None:
+    """Reject adapter rules that do not map each network adapter the restore point recorded exactly once, as recorded.
+
+    The 1.3-rev3 specification identifies a source adapter by the network interface recorded in the restore point: its
+    `networkInfo` row. It does not say where VBR connects an adapter left without a rule, so this tool asks for exactly
+    one rule per adapter. A rule's adapter must also carry the name
+    recorded for its id, as the row passed as-is does; `additionalInfo` is not compared.
+    """
+    ids = [mapping.sourceNetworkAdapter.network.id for mapping in mappings]
+    if repeated := list(dict.fromkeys(adapter_id for adapter_id in ids if ids.count(adapter_id) > 1)):
+        raise ToolError(
+            f"`{field}` maps the same source network adapter more than once (`sourceNetworkAdapter.network.id` "
+            f"{', '.join(map(repr, repeated))}): give each adapter a single rule."
+        )
+    rows = await _backed_up_networks(restore_point_id)
+    known = {row.get("id") for row in rows}
+    if unknown := [adapter_id for adapter_id in ids if adapter_id not in known]:
+        raise ToolError(
+            f"Unknown `{field}[].sourceNetworkAdapter.network.id` {', '.join(map(repr, unknown))}: the restore point's "
+            f"network adapters are {_network_labels(rows, with_id=True)} - pass its `networkInfo` rows as-is."
+        )
+    recorded_names = {row.get("id"): row.get("name") for row in rows}
+    for i, mapping in enumerate(mappings):
+        adapter = mapping.sourceNetworkAdapter.network
+        if isinstance(recorded := recorded_names[adapter.id], str) and adapter.name != recorded:
+            raise ToolError(
+                f"`{field}[{i}].sourceNetworkAdapter.network.name` is {adapter.name!r}, but the restore point records "
+                f"network adapter {adapter.id!r} as {recorded!r}: pass its `networkInfo` row as-is."
+            )
+    if unmapped := [row for row in rows if row.get("id") not in ids]:
+        raise ToolError(
+            f"`{field}` has no rule for the restore point's network adapters "
+            f"{_network_labels(unmapped, with_id=True)}: vbr-mcp needs a rule for every recorded adapter. Give each a "
+            "rule with a `targetNetwork` or `sourceNetworkAdapter.disconnect: true`."
+        )
+
+
+def _check_backed_up_without_networks(rows: list[dict[str, Any]]) -> None:
     """Reject a customized restore without `network` unless the VM has no networks to map.
 
-    Without a network mapping VBR silently keeps the source network settings, which can put the restored VM on the
-    original's network next to the original.
+    `rows` are the restore point's recorded networks. Without a network mapping VBR silently keeps the source network
+    settings, which can put the restored VM on the original's network next to the original.
     """
-    info = await vbr_client.post(f"/api/v1/restorePoints/{restore_point_id}/networkInfo", json={}, read_only=True)
-    names = [row.get("name") for row in (info or {}).get("data", []) if isinstance(row, dict)]
-    if names:
+    if not rows:
+        return
+    backed_up = f"The VM was backed up with networks {_network_labels(rows)}"
+    if vbr_client.speaks(_PLACEMENT_API_VERSION):
         raise ToolError(
-            f'mode="Customized" requires: network. The VM was backed up with networks {", ".join(map(repr, names))}, '
-            "whose settings VBR would otherwise silently keep: map each to a target `Network` row "
-            "(`browse_inventory(server_name=<destination_host.hostName>, hierarchy_type='Network')`)."
+            f'mode="Customized" requires: network. {backed_up}, whose settings VBR would otherwise silently keep: map '
+            "each to a target `Network` row (`browse_inventory(server_name=<destination_host.hostName>, "
+            "hierarchy_type='Network')`)."
         )
+    # Asking for `network` here would only have the next call refused on the API version.
+    needs = (
+        f"{backed_up}, so a customized restore of it needs `network`, and with it VBR 13.2 (REST API "
+        f"{_PLACEMENT_API_VERSION})"
+    )
+    if not vbr_client.api_version_recognised:
+        raise ToolError(_unrecognised_api_version(needs))
+    older = _older_api_version()
+    raise ToolError(
+        f"{needs}, but VBR_API_VERSION is {vbr_client.api_version}: this version of vbr-mcp cannot send a network "
+        f"mapping to {older}, so it cannot do a customized restore of this VM there. {_SET_PLACEMENT_API_VERSION} On "
+        f"{older}, do this restore in the VBR console or with an earlier vbr-mcp release."
+    )
 
 
 async def _check_disk_names(restore_point_id: UUID, disk_names: list[str]) -> None:
@@ -547,8 +758,6 @@ async def _check_disk_names(restore_point_id: UUID, disk_names: list[str]) -> No
             f"restore point's disks {', '.join(map(repr, known)) or '(none)'} - use those exact values, not "
             ".vmdk file names, device keys or controller slots."
         )
-    if len(set(disk_names)) != len(disk_names):
-        raise ToolError("`datastore.diskMappings` maps the same disk more than once.")
 
 
 def _check_restore_proxies(restore_proxies: RestoreProxySpec | None) -> None:

@@ -41,6 +41,16 @@ class IPv6SettingsModel(BaseModel):
     alternateDNSServer: Annotated[str | None, Field(description="Alternate DNS server address.")] = None
 
 
+class CommonMetaInfo(BaseModel):
+    """Object for meta information."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    field: Annotated[str, Field(description="Property name.")]
+    data: Annotated[str, Field(description="Property value.")]
+
+
 class ObjectRestorePointNetworkInfoModel(BaseModel):
     """Details on backup object network interfaces.
 
@@ -53,6 +63,10 @@ class ObjectRestorePointNetworkInfoModel(BaseModel):
     )
     id: Annotated[str, Field(description="ID of the network interface.")]
     name: Annotated[str, Field(description="Name of the network interface.")]
+    additionalInfo: Annotated[
+        list[CommonMetaInfo] | None,
+        Field(description="Additional information about the network record."),
+    ] = None
 
 
 class IPv4ApplianceSettingsModel(BaseModel):
@@ -113,14 +127,29 @@ class InstantViVMRecoveryHelperApplianceSpec(BaseModel):
     ipv6Address: IPv6ApplianceSettingsModel | None = None
 
 
-class InstantViVMRecoveryNetworkMappingSpec(BaseModel):
-    """Network mapping."""
+class ViRestoreSourceNetworkAdapterModel(BaseModel):
+    """Source network adapter of a cross-platform restore to VMware vSphere, identified by the network interface recorded in the restore point."""
 
     model_config = ConfigDict(
         extra="forbid",
     )
-    sourceNetwork: ObjectRestorePointNetworkInfoModel
-    targetNetwork: VmwareObjectModel
+    network: ObjectRestorePointNetworkInfoModel
+    disconnect: Annotated[
+        bool,
+        Field(
+            description="If `true`, the source network adapter will not be connected to any virtual network.",
+        ),
+    ] = False
+
+
+class ViRestoreTargetNetworkAdapterMappingModel(BaseModel):
+    """Network mapping rule for a single source network adapter: pass `targetNetwork`, or disconnect the adapter."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    sourceNetworkAdapter: ViRestoreSourceNetworkAdapterModel
+    targetNetwork: VmwareObjectModel | None = None
 
 
 class InstantViVMCustomizedRecoveryDestinationSpec(BaseModel):
@@ -157,8 +186,8 @@ class InstantViVMOtherPlatformRecoveryDestinationSpec(BaseModel):
     folder: VmwareObjectModel | None = None
     resourcePool: VmwareObjectModel | None = None
     networkMapping: Annotated[
-        list[InstantViVMRecoveryNetworkMappingSpec] | None,
-        Field(description="Array of network mapping rules between the source and target networks."),
+        list[ViRestoreTargetNetworkAdapterMappingModel] | None,
+        Field(description="Array of network mapping rules, one per source network adapter."),
     ] = None
     helperAppliance: InstantViVMRecoveryHelperApplianceSpec | None = None
     biosUuidPolicy: Annotated[
